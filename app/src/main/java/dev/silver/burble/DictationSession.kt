@@ -297,7 +297,13 @@ class DictationSession(
     private fun resend(seg: Segment) {
         val r = connect(seg)
         seg.recognizer = r
-        r.feed(seg.file.readBytes())
+        val bytes = seg.file.readBytes()
+        // All at once, where a live session gets its audio as it is spoken. A file that doesn't
+        // start with an Ogg page would be refused whatever the network.
+        val ogg = bytes.size >= 4 && String(bytes, 0, 4, Charsets.US_ASCII) == "OggS"
+        android.util.Log.i(TAG, "segment ${seg.index} sent again from its file, attempt ${seg.attempt}, " +
+            "${bytes.size} bytes${if (ogg) "" else ", not Ogg"}")
+        r.feed(bytes)
         r.finish()
     }
 
@@ -305,7 +311,7 @@ class DictationSession(
         if (cancelled || attempt != seg.attempt) return
         if (r.isFailure && seg.recording) {
             // The rest of this segment's audio goes to its file only, and is sent when it ends.
-            android.util.Log.w(TAG, "segment ${seg.index} failed while recording", r.exceptionOrNull())
+            android.util.Log.w(TAG, "segment ${seg.index} failed while recording: ${r.exceptionOrNull()?.let(::describe)}")
             seg.recognizer = null
             return
         }

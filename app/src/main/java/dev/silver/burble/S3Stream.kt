@@ -13,6 +13,7 @@ import okhttp3.Response
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.util.Log
 import okio.BufferedSink
 import java.io.IOException
@@ -62,9 +63,12 @@ class S3Stream(
     @Volatile private var ended = false
     private var finalText: String? = null
     private var intent = UserIntent.DICTATION
+    private val stats = Stats()
 
     override fun feed(chunk: ByteArray) {
-        if (chunk.isNotEmpty()) queue.put(chunk)
+        if (chunk.isEmpty()) return
+        stats.audioBytes += chunk.size
+        queue.put(chunk)
     }
 
     override fun finish() {
@@ -72,6 +76,7 @@ class S3Stream(
     }
 
     override fun cancel() {
+        if (!finished) Log.i(TAG, stats.line("cancelled"))
         finished = true
         queue.clear()
         queue.put(END)
@@ -103,6 +108,7 @@ class S3Stream(
             .header("x-android-package", Identity.PACKAGE)
             .header("x-android-cert", Identity.CERT)
             .post(body)
+            .tag(Stats::class.java, stats)
             .build()
         call = http.newCall(req)
         call?.enqueue(object : Callback {
@@ -163,7 +169,7 @@ class S3Stream(
             // A session already answered or cancelled stops writing; otherwise the response side
             // reports the failure once the call is gone.
             if (!finished) {
-                android.util.Log.w("S3Stream", "audio upload failed", e)
+                Log.w(TAG, "audio upload failed: ${describe(e)}")
                 call?.cancel()
             }
         }
@@ -185,7 +191,11 @@ class S3Stream(
                 if (len > 4_000_000) throw S3Exception(-1, "oversized frame $len")
                 val payload = ByteArray(len)
                 if (readFully(src, payload) < len) break
-                if (++messages == 1) Latency.mark("first response message")
+                if (++messages == 1) {
+                    Latency.mark("first response message")
+                    stats.firstResponseMs = stats.elapsedMs()
+                }
+                stats.responses = messages
                 handleMessage(payload)
             }
             val trailers = resp.trailers()
@@ -254,6 +264,7 @@ class S3Stream(
     private fun complete(r: Result<String>) {
         if (finished) return
         finished = true
+        Log.i(TAG, stats.line(r))
         queue.put(END) // wakes the writer, which stops
         onDone(r)
     }
@@ -370,15 +381,45 @@ object S3 {
      * wait for an answer that never comes.
      */
     fun watchNetwork(context: Context) {
+        // The callback reports a default network at once; none comes when there is none.
+        network = "none"
         context.getSystemService(ConnectivityManager::class.java)
             .registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) = client.connectionPool.evictAll()
-                override fun onLost(network: Network) = client.connectionPool.evictAll()
+                override fun onLost(network: Network) {
+                    client.connectionPool.evictAll()
+                    noteNetwork("none")
+                }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                    noteNetwork(describe(caps))
             })
     }
 
+    /** The default network as last seen: its transport, and whether Android found it reaches the internet. */
+    @Volatile var network = "unknown"
+        private set
+
+    /** Logs each change, so a problem report shows the network around a failure. */
+    private fun noteNetwork(now: String) {
+        if (now == network) return
+        network = now
+        Log.i("S3Stream", "network: $now")
+    }
+
+    private fun describe(caps: NetworkCapabilities): String {
+        val transport = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        val vpn = if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) " over VPN" else ""
+        val ok = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) "validated" else "not validated"
+        return "$transport$vpn, $ok"
+    }
+
     private fun newClient(): OkHttpClient = OkHttpClient.Builder()
-        .eventListener(Timing)
+        .eventListenerFactory { call -> Timing(call.request().tag(Stats::class.java)) }
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -388,11 +429,52 @@ object S3 {
         .build()
 }
 
-/** The connection's steps, into [Latency]. */
-private object Timing : EventListener() {
-    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) =
+/**
+ * What one server session did, logged in one line at its end ([line]), so a problem report shows
+ * which side failed: the network (no validated network, a connect or DNS error), Google (a gRPC
+ * status from the server) or Burble (a broken response, or only resends failing). No words.
+ */
+internal class Stats {
+    private val startMs = android.os.SystemClock.elapsedRealtime()
+    @Volatile var audioBytes = 0L
+    @Volatile var responses = 0
+    @Volatile var firstResponseMs = -1L
+    /** A new connection was started; it may have failed before [connection] was set. */
+    @Volatile var connecting = false
+    /** "new", or "reused" for a connection an earlier session opened; null before one is acquired. */
+    @Volatile var connection: String? = null
+    @Volatile var protocol: String? = null
+
+    fun elapsedMs() = android.os.SystemClock.elapsedRealtime() - startMs
+
+    fun line(r: Result<String>): String = line(r.fold(
+        onSuccess = { if (it.isEmpty()) "no words" else "text" },
+        onFailure = ::describe,
+    ))
+
+    fun line(outcome: String): String {
+        val first = if (firstResponseMs >= 0) ", first at $firstResponseMs ms" else ""
+        return "session ended: $outcome; ${elapsedMs()} ms, $audioBytes bytes of audio queued, $responses responses$first; " +
+            "connection ${connection ?: if (connecting) "not made" else "none"}${protocol?.let { " $it" } ?: ""}; network ${S3.network}"
+    }
+}
+
+internal fun describe(e: Throwable): String =
+    generateSequence(e) { it.cause.takeIf { c -> c !== it } }.take(3)
+        .joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message?.take(120)}" }
+
+/** The connection's steps, into [Latency], and into the session's [Stats]. */
+private class Timing(private val stats: Stats?) : EventListener() {
+    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+        stats?.connecting = true
         Latency.mark("connecting")
+    }
     override fun secureConnectEnd(call: Call, handshake: Handshake?) = Latency.mark("TLS connected")
-    override fun connectionAcquired(call: Call, connection: Connection) =
+    override fun connectionAcquired(call: Call, connection: Connection) {
+        if (stats != null) {
+            stats.connection = if (stats.connecting) "new" else "reused"
+            stats.protocol = connection.protocol().toString()
+        }
         Latency.mark("connection acquired, ${connection.protocol()}")
+    }
 }

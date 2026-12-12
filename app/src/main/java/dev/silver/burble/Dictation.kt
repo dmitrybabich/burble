@@ -269,7 +269,7 @@ object Dictation {
         val next = r.fold(
             onSuccess = { State.Error(ErrorKind.NOTHING_HEARD) },
             onFailure = { e ->
-                android.util.Log.e(TAG, "dictation failed", e)
+                android.util.Log.e(TAG, "dictation failed: ${kindOf(e)}, ${describe(e)}")
                 State.Error(kindOf(e), e.message?.take(120), canRetry = retryable)
             },
         )
