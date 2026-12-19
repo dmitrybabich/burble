@@ -47,6 +47,7 @@ import dev.silver.burble.ui.theme.AppTheme
 import dev.silver.burble.BubbleShape
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Job
@@ -139,6 +140,7 @@ class Overlay(
     private var bubble: ComposeView? = null
     private var touch: TouchFrame? = null
     private var pill: ComposeView? = null
+    private var card: ComposeView? = null
     private var owner: Owner? = null
     private var scope: CoroutineScope? = null
     private var snap: Job? = null
@@ -159,6 +161,22 @@ class Overlay(
     /** Watches touches elsewhere: Android says when one happens, not where, nor in which app. */
     private val touchParams = overlayParams("Burble touch", WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH)
     private val pillParams = overlayParams("Burble label", 0)
+    private fun cardWindowWidth(): Int {
+        val screenW = context.resources.displayMetrics.widthPixels
+        return (screenW - (24 * density).roundToInt()).coerceIn(1, (420 * density).roundToInt())
+    }
+    private val cardParams = WindowManager.LayoutParams(
+        cardWindowWidth(),
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        windowType,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        title = "Burble card"
+        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        y = (16 * density).roundToInt()
+    }
 
     init {
         // The side edge and the centre's share of the usable height, so it survives rotation.
@@ -202,6 +220,10 @@ class Overlay(
             owned(o)
             setContent { AppTheme { LivePill(ui) } }
         }
+        val resultView = ComposeView(context).apply {
+            owned(o)
+            setContent { AppTheme { LiveResultCard(ui) } }
+        }
         val frame = TouchFrame(context)
         ui.screen.value = screen()
         // Nothing shows yet, so the window can start anywhere: centred on the full bubble.
@@ -210,18 +232,19 @@ class Overlay(
         try {
             windowManager.addView(view, params)
             windowManager.addView(label, pillParams)
+            windowManager.addView(resultView, cardParams)
             windowManager.addView(frame, touchParams)
         } catch (e: WindowManager.BadTokenException) {
             // The service's window token is gone: Accessibility turned it off as the bubble came
             // up (OPPO CPH2557, Test Lab 2026-11-04, a crash until then). Nothing to show until it
             // connects again.
             Log.w(TAG, "no window token, no bubble: ${e.message}")
-            for (v in listOf(view, label, frame)) runCatching { windowManager.removeView(v) }
+            for (v in listOf(view, label, resultView, frame)) runCatching { windowManager.removeView(v) }
             scope?.cancel(); scope = null
             o.destroy(); owner = null
             return false
         }
-        bubble = view; pill = label; touch = frame
+        bubble = view; pill = label; card = resultView; touch = frame
         addTarget()
         touchable()
         o.resume()
@@ -266,6 +289,17 @@ class Overlay(
                 pill?.let { runCatching { windowManager.updateViewLayout(it, pillParams) } }
             }
         }
+        scope?.launch {
+            combine(
+                Dictation.resultCard,
+                snapshotFlow { !ui.locked.value && !ui.closing.value },
+            ) { result, ok -> result != null && ok }
+                .distinctUntilChanged()
+                .collect { showCard ->
+                    setFlag(cardParams, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, !showCard)
+                    card?.let { runCatching { windowManager.updateViewLayout(it, cardParams) } }
+                }
+        }
         return true
     }
 
@@ -285,8 +319,8 @@ class Overlay(
         // The target too, should Burble go mid-drag before its own exit ran.
         keepFlightView = false
         targetShown.value = false
-        for (v in listOfNotNull(view, touch, pill, target, flightView)) runCatching { windowManager.removeView(v) }
-        touch = null; pill = null; target = null; flightView = null
+        for (v in listOfNotNull(view, touch, pill, card, target, flightView)) runCatching { windowManager.removeView(v) }
+        touch = null; pill = null; card = null; target = null; flightView = null
         owner?.destroy()
         owner = null
     }
@@ -345,6 +379,8 @@ class Overlay(
         pillParams.at(l.pill, sized = true)
         applyTouch()
         pill?.let { runCatching { windowManager.updateViewLayout(it, pillParams) } }
+        cardParams.width = cardWindowWidth()
+        card?.let { runCatching { windowManager.updateViewLayout(it, cardParams) } }
     }
 
     private fun applyTouch() {

@@ -7,10 +7,16 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 import java.util.Properties
@@ -43,9 +49,26 @@ object Dictation {
     /** [UNSENT]: audio a stopped process left behind ([recover]). */
     enum class ErrorKind { NO_MIC, NOTHING_HEARD, QUOTA, REJECTED, NETWORK, OTHER, UNSENT }
 
+    /** State of the floating result card shown after a dictation finishes. */
+    data class ResultState(
+        val originalText: String,
+        val currentText: String,
+        val history: List<String> = emptyList(),
+        val appliedPromptName: String? = null,
+        val inserted: Boolean,
+        val reworking: Boolean = false,
+        val listeningInstruction: Boolean = false,
+        val reworkError: String? = null,
+        val atMs: Long = SystemClock.uptimeMillis(),
+    )
+
     private val main = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
+
+    private val _resultCard = MutableStateFlow<ResultState?>(null)
+    val resultCard: StateFlow<ResultState?> = _resultCard.asStateFlow()
 
     /**
      * The voice against the room ([VoiceLevel]), 0..1, every 32 ms while listening.
@@ -57,6 +80,10 @@ object Dictation {
     private var session: DictationSession? = null
     /** The field the dictation started in; the text goes back there even if it lost focus. */
     private var target: InsertionService.Target? = null
+    private var lastInsertion: InsertionService.Insertion? = null
+    private var lastTarget: InsertionService.Target? = null
+    private var instructionSession: DictationSession? = null
+    private var reworkJob: Job? = null
     private var debug = false
     private var app: Context? = null
     @Volatile private var levelOverride: Float? = null
@@ -81,6 +108,7 @@ object Dictation {
             return
         }
         this.app = app
+        dismissResult()
         // A failed dictation never gets here: a tap retries it.
         session?.cancel()
         _state.value = State.Listening
@@ -153,9 +181,11 @@ object Dictation {
 
     /** Drops the dictation without delivering anything. */
     fun cancel() {
+        reworkJob?.cancel()
         session?.cancel()
         session = null
         target = null
+        dismissResult()
         _level.value = 0f
         _state.value = State.Idle
         app?.let(::recover)
@@ -260,9 +290,27 @@ object Dictation {
             // The audio goes once the words are in a field or on the clipboard. Cancelled or
             // replaced while the field is read back, the dictation delivers nothing more.
             val current = { _state.value != State.Idle && from === session }
-            deliver(context, text, into, current) { done ->
-                dropSession()
-                _state.value = done
+            val settings = Prefs.settings.value
+            val autoPrompt = settings.autoPromptId?.let { id ->
+                AiPrompts.parse(settings.promptsJson).firstOrNull { it.id == id }
+            }
+            val apiKey = GeminiClient.effectiveApiKey(settings)
+            if (autoPrompt != null && apiKey.isNotBlank()) {
+                reworkJob?.cancel()
+                reworkJob = scope.launch {
+                    val reworked = GeminiClient.rework(text, autoPrompt.instruction, apiKey, settings.geminiModel)
+                        .getOrElse { text }
+                    if (!current()) return@launch
+                    deliverWithCard(context, text, reworked, autoPrompt.name, into, current) { done ->
+                        dropSession()
+                        _state.value = done
+                    }
+                }
+            } else {
+                deliverWithCard(context, text, text, null, into, current) { done ->
+                    dropSession()
+                    _state.value = done
+                }
             }
             return
         }
@@ -278,6 +326,230 @@ object Dictation {
         _state.value = next
     }
 
+    private fun deliverWithCard(
+        context: Context,
+        originalText: String,
+        text: String,
+        promptName: String?,
+        into: InsertionService.Target?,
+        current: () -> Boolean,
+        done: (State) -> Unit,
+    ) {
+        lastTarget = into
+        deliver(context, text, into, current) { state, insertion ->
+            lastInsertion = insertion
+            if (Prefs.settings.value.resultCardEnabled && state is State.Done) {
+                _resultCard.value = ResultState(
+                    originalText = originalText,
+                    currentText = text,
+                    history = if (promptName != null && originalText != text) listOf(originalText) else emptyList(),
+                    appliedPromptName = promptName,
+                    inserted = state.output == Output.INSERT,
+                )
+            }
+            done(state)
+        }
+    }
+
+    /**
+     * Reworks the current result card text using [prompt] via Gemini, replacing the inserted text
+     * in-place when possible.
+     */
+    fun rework(context: Context, prompt: AiPrompt) {
+        applyRework(context, prompt.instruction, prompt.name)
+    }
+
+    /**
+     * Records a spoken instruction via Rambler and applies it to the result card text via Gemini.
+     * Tap once to start listening, tap again to stop and apply.
+     */
+    fun toggleVoiceInstruction(context: Context) {
+        val card = _resultCard.value ?: return
+        val activeInstr = instructionSession
+        if (activeInstr != null && activeInstr.isActive) {
+            activeInstr.stop()
+            AudioFocus.release(context.applicationContext)
+            _resultCard.value = card.copy(
+                listeningInstruction = false,
+                reworking = true,
+                reworkError = null,
+                atMs = SystemClock.uptimeMillis(),
+            )
+            return
+        }
+        if (card.reworking) return
+        val app = context.applicationContext
+        if (app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            _resultCard.value = card.copy(reworkError = "Microphone permission required", atMs = SystemClock.uptimeMillis())
+            return
+        }
+        val settings = Prefs.settings.value
+        if (GeminiClient.effectiveApiKey(settings).isBlank()) {
+            _resultCard.value = card.copy(reworkError = "Set Gemini API key in AI settings", atMs = SystemClock.uptimeMillis())
+            return
+        }
+        instructionSession?.cancel()
+        val languages = if (settings.languagesFromKeyboard) KeyboardLanguages.read(app) else settings.languages
+        val request = S3Request(
+            language = languages.firstOrNull() ?: Locale.getDefault().toLanguageTag(),
+            extraLanguages = languages.drop(1),
+            triggerApp = target?.packageName?.takeIf { it != app.packageName },
+        )
+        val dir = File(pendingDir(app), "instr_${System.currentTimeMillis()}")
+        lateinit var instr: DictationSession
+        instr = DictationSession(
+            dir = dir,
+            newRecognizer = { onDone -> DebugAudio.recognizer(app, onDone) ?: S3Stream(request, onDone) },
+            onAudioEnd = {
+                main.post {
+                    AudioFocus.release(app)
+                    val latest = _resultCard.value ?: return@post
+                    if (instructionSession === instr && latest.listeningInstruction) {
+                        _resultCard.value = latest.copy(
+                            listeningInstruction = false,
+                            reworking = true,
+                            atMs = SystemClock.uptimeMillis(),
+                        )
+                    }
+                }
+            },
+            onResult = { res ->
+                main.post {
+                    dir.deleteRecursively()
+                    if (instructionSession !== instr) return@post
+                    instructionSession = null
+                    AudioFocus.release(app)
+                    val spoken = res.getOrNull()?.trim().orEmpty()
+                    val latest = _resultCard.value ?: return@post
+                    if (spoken.isNotBlank()) {
+                        applyRework(app, spoken, "🎙️ Voice edit", fromVoice = true)
+                    } else {
+                        _resultCard.value = latest.copy(
+                            listeningInstruction = false,
+                            reworking = false,
+                            reworkError = res.exceptionOrNull()?.message?.take(80) ?: "Didn't catch an instruction",
+                            atMs = SystemClock.uptimeMillis(),
+                        )
+                    }
+                }
+            },
+        )
+        instructionSession = instr
+        _resultCard.value = card.copy(
+            listeningInstruction = true,
+            reworkError = null,
+            atMs = SystemClock.uptimeMillis(),
+        )
+        AudioFocus.hold(app)
+        MicService.start(app)
+        instr.start()
+    }
+
+    private fun applyRework(context: Context, instruction: String, label: String, fromVoice: Boolean = false) {
+        val card = _resultCard.value ?: return
+        if (!fromVoice && card.reworking && !card.listeningInstruction) return
+        val settings = Prefs.settings.value
+        val apiKey = GeminiClient.effectiveApiKey(settings)
+        if (apiKey.isBlank()) {
+            _resultCard.value = card.copy(reworkError = "Set Gemini API key in AI settings")
+            return
+        }
+        reworkJob?.cancel()
+        _resultCard.value = card.copy(
+            reworking = true,
+            listeningInstruction = false,
+            reworkError = null,
+            atMs = SystemClock.uptimeMillis(),
+        )
+        reworkJob = scope.launch {
+            val result = GeminiClient.rework(card.currentText, instruction, apiKey, settings.geminiModel)
+            val latest = _resultCard.value ?: return@launch
+            result.fold(
+                onSuccess = { newText ->
+                    val replaced = if (latest.inserted) {
+                        lastInsertion?.let { InsertionService.instance?.replaceInsertion(it, newText) }
+                    } else null
+                    if (replaced != null) lastInsertion = replaced
+                    if (!latest.inserted || replaced == null) {
+                        copy(context, newText)
+                    }
+                    _resultCard.value = latest.copy(
+                        currentText = newText,
+                        history = latest.history + latest.currentText,
+                        appliedPromptName = label,
+                        reworking = false,
+                        listeningInstruction = false,
+                        reworkError = null,
+                        atMs = SystemClock.uptimeMillis(),
+                    )
+                },
+                onFailure = { e ->
+                    _resultCard.value = latest.copy(
+                        reworking = false,
+                        listeningInstruction = false,
+                        reworkError = e.message?.take(80) ?: "Gemini request failed",
+                        atMs = SystemClock.uptimeMillis(),
+                    )
+                },
+            )
+        }
+    }
+
+    fun undoRework() {
+        val card = _resultCard.value ?: return
+        val prev = card.history.lastOrNull() ?: return
+        val replaced = if (card.inserted) {
+            lastInsertion?.let { InsertionService.instance?.replaceInsertion(it, prev) }
+        } else null
+        if (replaced != null) lastInsertion = replaced
+        _resultCard.value = card.copy(
+            currentText = prev,
+            history = card.history.dropLast(1),
+            appliedPromptName = if (card.history.size <= 1) null else card.appliedPromptName,
+            reworkError = null,
+            atMs = SystemClock.uptimeMillis(),
+        )
+    }
+
+    fun insertResult(context: Context) {
+        val card = _resultCard.value ?: return
+        val service = InsertionService.instance ?: run {
+            copy(context, card.currentText)
+            return
+        }
+        val targetNow = service.tappedTarget() ?: service.captureTarget() ?: lastTarget ?: run {
+            copy(context, card.currentText)
+            return
+        }
+        service.insert(targetNow, card.currentText, { _resultCard.value != null }) { ins ->
+            if (ins != null) {
+                lastInsertion = ins
+                _resultCard.value = _resultCard.value?.copy(inserted = true, atMs = SystemClock.uptimeMillis())
+            } else {
+                copy(context, card.currentText)
+            }
+        }
+    }
+
+    fun dismissResult() {
+        val hadInstr = instructionSession != null
+        instructionSession?.cancel()
+        instructionSession = null
+        if (hadInstr) app?.let { AudioFocus.release(it) }
+        reworkJob?.cancel()
+        lastInsertion = null
+        lastTarget = null
+        _resultCard.value = null
+    }
+
+    /** Hides the result card/dot when the focused input field loses focus. */
+    fun onInputLostFocus() {
+        val card = _resultCard.value ?: return
+        if (card.listeningInstruction || card.reworking) return
+        if (SystemClock.uptimeMillis() - card.atMs < 600L) return
+        dismissResult()
+    }
+
     /**
      * Into the last text field the user tapped while dictating, else the field the dictation
      * started in; when neither takes them, onto the clipboard, where Android's own preview
@@ -288,11 +560,11 @@ object Dictation {
      * Once [current] is false, nothing more happens: no read, no copy, no [done].
      */
     private fun deliver(context: Context, text: String, into: InsertionService.Target?, current: () -> Boolean,
-                        done: (State) -> Unit) {
+                        done: (State, InsertionService.Insertion?) -> Unit) {
         val service = InsertionService.instance
         val tapped = service?.tappedTarget()
         if (service == null) {
-            if (current()) done(toClipboard(context, text))
+            if (current()) done(toClipboard(context, text), null)
             return
         }
         var insertion: InsertionService.Insertion? = null
@@ -305,7 +577,7 @@ object Dictation {
                 if (tapped == null && into == null) Log.d(TAG, "insert fell back: no field tapped or focused at the start")
                 val copied = toClipboard(context, text)
                 service.showKeyboard()
-                return@pickTarget done(copied)
+                return@pickTarget done(copied, null)
             }
             val ins = insertion!!
             Latency.mark("inserted")
@@ -313,11 +585,11 @@ object Dictation {
             confirm(service, ins, 0, current) { landed ->
                 if (landed) {
                     Log.d(TAG, "delivered: inserted")
-                    done(State.Done(text, Output.INSERT))
+                    done(State.Done(text, Output.INSERT), ins)
                 } else {
                     Log.d(TAG, "insert fell back: ${ins.field.className} took the text but doesn't show it " +
                         "${CHECK_MS.sum()} ms later")
-                    done(toClipboard(context, text))
+                    done(toClipboard(context, text), null)
                 }
             }
         }

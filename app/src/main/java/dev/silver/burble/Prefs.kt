@@ -44,17 +44,28 @@ data class Settings(
     val hideKeyboard: Boolean = true,
     /** Pause other apps' music and videos while the microphone listens ([AudioFocus]). */
     val pauseAudio: Boolean = true,
-    val checkUpdates: Boolean = true,
+    val checkUpdates: Boolean = false,
     /** BCP-47 tags the user chose; the first is [language], the others go as secondary locales. */
     val languages: List<String> = listOf(language),
     /** Dictate in the keyboard's languages, read at each start, rather than [languages]. */
     val languagesFromKeyboard: Boolean = true,
     /** "Use Burble": the main switch on home and the Quick Settings tile. Off, the bubble is gone. */
     val bubbleOn: Boolean = true,
-    val bubbleShow: BubbleShow = BubbleShow.ALWAYS,
+    val bubbleShow: BubbleShow = BubbleShow.TYPING,
     /** The bubble's opacity in Idle, 20 to 100 %; every other state is opaque. */
     val idleOpacity: Int = 100,
     val whenIdle: WhenIdle = WhenIdle.SHRINK,
+    /** Show the floating result card with Gemini AI actions after dictation finishes. */
+    val resultCardEnabled: Boolean = true,
+    /** Show a compact floating ✨ dot with dropdown actions instead of the full card. */
+    val compactResultDot: Boolean = true,
+    /** Optional user-provided Gemini API key (overrides BuildConfig.GEMINI_API_KEY when set). */
+    val geminiApiKey: String = "",
+    val geminiModel: String = "gemini-2.5-flash",
+    /** Optional prompt id applied automatically right after Rambler finishes. */
+    val autoPromptId: String? = null,
+    /** JSON-encoded list of [AiPrompt]; empty uses [AiPrompts.defaults]. */
+    val promptsJson: String = "",
 )
 
 /** App settings in SharedPreferences, mirrored in a StateFlow every screen and service reads. */
@@ -90,6 +101,12 @@ object Prefs {
             .putString("bubbleShow", next.bubbleShow.name)
             .putInt("idleOpacity", next.idleOpacity)
             .putString("whenIdle", next.whenIdle.name)
+            .putBoolean("resultCardEnabled", next.resultCardEnabled)
+            .putBoolean("compactResultDot", next.compactResultDot)
+            .putString("geminiApiKey", next.geminiApiKey)
+            .putString("geminiModel", next.geminiModel)
+            .putString("autoPromptId", next.autoPromptId)
+            .putString("promptsJson", next.promptsJson)
             .apply()
         _settings.value = next
     }
@@ -122,6 +139,12 @@ object Prefs {
             bubbleShow = enumOr(sp.getString("bubbleShow", null), d.bubbleShow),
             idleOpacity = sp.getInt("idleOpacity", d.idleOpacity),
             whenIdle = enumOr(sp.getString("whenIdle", null), d.whenIdle),
+            resultCardEnabled = sp.getBoolean("resultCardEnabled", d.resultCardEnabled),
+            compactResultDot = sp.getBoolean("compactResultDot", d.compactResultDot),
+            geminiApiKey = sp.getString("geminiApiKey", null) ?: d.geminiApiKey,
+            geminiModel = sp.getString("geminiModel", null) ?: d.geminiModel,
+            autoPromptId = sp.getString("autoPromptId", null)?.takeIf { it.isNotBlank() },
+            promptsJson = sp.getString("promptsJson", null) ?: d.promptsJson,
         )
     }
 

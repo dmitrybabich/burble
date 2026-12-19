@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -43,7 +45,7 @@ android {
         minSdk = 33
         targetSdk = 36
         // Release builds pass -PversionName from the tag (v1.2.3 gives 1.2.3).
-        val version = providers.gradleProperty("versionName").orNull ?: "0.1.0"
+        val version = providers.gradleProperty("versionName").orNull ?: "0.2.3"
         versionName = version
         // 1.2.3 is 10203: the in-app updater only installs a higher versionCode.
         versionCode = version.substringBefore('-').split('.').map { it.toInt() }
@@ -52,6 +54,15 @@ android {
         val updates = providers.gradleProperty("updatesUrl").orNull
             ?: "https://api.github.com/repos/T0mSIlver/burble/releases/latest"
         buildConfigField("String", "UPDATES_URL", "\"$updates\"")
+        val localProps = Properties().apply {
+            val f = rootProject.file("local.properties")
+            if (f.exists()) f.inputStream().use { load(it) }
+        }
+        val geminiKey = (localProps.getProperty("burble.geminiApiKey")
+            ?: localProps.getProperty("dictate.geminiApiKey")
+            ?: System.getenv("GEMINI_API_KEY")
+            ?: "").replace("\"", "\\\"")
+        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiKey\"")
         // The device-lab tests in src/androidTest (docs/testlab.md); debug builds only.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

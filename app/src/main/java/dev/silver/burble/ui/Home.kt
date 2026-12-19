@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Gavel
@@ -85,7 +86,7 @@ class HomeActions(
 internal const val SOURCE = "https://github.com/T0mSIlver/burble"
 
 /** Home and the pages under it, each opened from the one before it in the stack. */
-enum class Page { HOME, ADVANCED, LANGUAGES, LOOK, ABOUT, LICENCES, LICENCE, REPORT }
+enum class Page { HOME, AI, ADVANCED, LANGUAGES, LOOK, ABOUT, LICENCES, LICENCE, REPORT }
 
 private val PagesSaver = listSaver<List<Page>, String>({ it.map(Page::name) }, { it.map(Page::valueOf) })
 
@@ -176,6 +177,7 @@ fun Home(
                 item("gap") { Spacer(listItemMotion().size(24.dp)) }
                 item("pages") {
                     Box(listItemMotion()) { Group(listOf(
+                        linkRow(Icons.Outlined.AutoAwesome, "AI & Result Card", if (settings.resultCardEnabled) "Card on · ${settings.geminiModel}" else "Card off") { open(Page.AI) },
                         linkRow(Icons.Outlined.Tune, stringResource(R.string.advanced), null) { open(Page.ADVANCED) },
                         linkRow(Icons.Outlined.Info, stringResource(R.string.section_about), stringResource(R.string.version, version)) { open(Page.ABOUT) },
                     )) }
@@ -186,6 +188,7 @@ fun Home(
     PageStack(stack, onBack = back, Modifier.fillMaxSize()) { p ->
         when (p) {
             Page.HOME -> HomeMain()
+            Page.AI -> AiSettings(settings, set, onBack = close(p))
             Page.ADVANCED -> Advanced(settings, keyboard, actions, onLanguages = { open(Page.LANGUAGES) }, onBack = close(p))
             Page.LANGUAGES -> LanguagesScreen(
                 current = settings.languages,

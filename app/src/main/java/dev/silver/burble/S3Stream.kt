@@ -3,6 +3,7 @@ package dev.silver.burble
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Connection
+import okhttp3.Dns
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.MediaType.Companion.toMediaType
@@ -16,6 +17,7 @@ import android.net.Network
 import android.util.Log
 import okio.BufferedSink
 import java.io.IOException
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.LinkedBlockingQueue
@@ -378,6 +380,10 @@ object S3 {
     }
 
     private fun newClient(): OkHttpClient = OkHttpClient.Builder()
+        .dns(object : Dns {
+            override fun lookup(hostname: String) =
+                Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+        })
         .eventListener(Timing)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)

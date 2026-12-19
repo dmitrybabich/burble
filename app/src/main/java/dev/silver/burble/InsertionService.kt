@@ -153,6 +153,7 @@ class InsertionService : AccessibilityService() {
         if (locked) {
             // The lock screen's password may need the keyboard: never keep it hidden there.
             showKeyboard()
+            Dictation.dismissResult()
         } else {
             visibility.wake()
             followDictation(Dictation.state.value)
@@ -200,7 +201,9 @@ class InsertionService : AccessibilityService() {
     private fun updateAway(keyboardLeft: Boolean = false) {
         main.removeCallbacks(goAway)
         main.removeCallbacks(keyboardWent)
+        main.removeCallbacks(cardFocusLost)
         val field = focusedField()
+        if (field == null) main.postDelayed(cardFocusLost, 350L)
         val mode = Prefs.settings.value.bubbleShow
         visibility.focus(field?.key(), mode)
         val handsOff = keyboardHandsOff()
@@ -215,9 +218,14 @@ class InsertionService : AccessibilityService() {
         }
     }
 
-    private fun shouldShow(field: AccessibilityNodeInfo? = focusedField(), handsOff: Boolean = keyboardHandsOff()) =
-        visibility.shows(Dictation.state.value != Dictation.State.Idle, Prefs.settings.value.bubbleShow,
-            field != null && keyboardUpFor(field), handsOff)
+    private fun shouldShow(field: AccessibilityNodeInfo? = focusedField(), handsOff: Boolean = keyboardHandsOff()): Boolean {
+        val dictating = when (Dictation.state.value) {
+            Dictation.State.Listening, Dictation.State.Finishing, is Dictation.State.Done -> true
+            is Dictation.State.Error -> field != null || Prefs.settings.value.bubbleShow == BubbleShow.ALWAYS
+            Dictation.State.Idle -> false
+        }
+        return visibility.shows(dictating, Prefs.settings.value.bubbleShow, field != null && keyboardUpFor(field), handsOff)
+    }
 
     /**
      * The keyboard is up, or Burble keeps it down or is bringing it back. On Burble's own screens
@@ -291,6 +299,19 @@ class InsertionService : AccessibilityService() {
     }
 
     private val goAway = Runnable { away = true }
+    private val cardFocusLost = Runnable {
+        if (focusedField() == null) Dictation.onInputLostFocus()
+    }
+    private val cardFocusCheck = Runnable {
+        if (Dictation.resultCard.value != null) {
+            if (focusedField() == null) {
+                main.removeCallbacks(cardFocusLost)
+                main.postDelayed(cardFocusLost, 350L)
+            } else {
+                main.removeCallbacks(cardFocusLost)
+            }
+        }
+    }
 
     private val keyboardWent = Runnable { goWithKeyboard() }
 
@@ -310,6 +331,10 @@ class InsertionService : AccessibilityService() {
             event.source?.takeIf(::isField)?.let { appFocused = it }
         }
         if (event != null && Dictation.state.value.recording && tappedField(event)) noteTap(event)
+        if (Dictation.resultCard.value != null && event?.eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            main.removeCallbacks(cardFocusCheck)
+            main.postDelayed(cardFocusCheck, 120)
+        }
         // The keyboard came or went: with a keyboard that hands off, the bubble steps aside; with
         // "In text fields", it comes and goes with the keyboard.
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
@@ -693,6 +718,30 @@ class InsertionService : AccessibilityService() {
 
     /** What [insert] did: the [field], the text it held [before], and the [words] as they went in. */
     class Insertion(val field: AccessibilityNodeInfo, val before: String, val words: String)
+
+    /**
+     * Replaces [insertion]'s [Insertion.words] in-place with [newText] if the field is still live
+     * and still contains [Insertion.words]. Returns an updated [Insertion], or null if the field
+     * changed or refused the edit.
+     */
+    fun replaceInsertion(insertion: Insertion, newText: String): Insertion? {
+        val node = insertion.field
+        if (!node.refresh() || node.isPassword) return null
+        val currentText = existingText(node.text?.toString(), node.isShowingHintText, node.selectable())
+        val idx = currentText.lastIndexOf(insertion.words)
+        if (idx < 0) return null
+        val updated = currentText.substring(0, idx) + newText + currentText.substring(idx + insertion.words.length)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+        }
+        if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return null
+        val at = idx + newText.length
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, at)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, at)
+        })
+        return Insertion(node, currentText.substring(0, idx), newText)
+    }
 
     /**
      * Whether [insertion]'s words are in its field now, read back from it. A field can take the
